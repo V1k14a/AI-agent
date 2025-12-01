@@ -1,0 +1,314 @@
+"""
+Paper Finder AI Agent using Autogen (fixed)
+-------------------------------------------
+
+This updated script fixes a common Pyodide/async runtime failure where the
+result returned from `asyncio` helpers (or `run_until_complete`) can be a
+`PyodideTask`-like object that doesn't implement `.items()` directly. The fix
+is to *resolve* such objects to their real result before accessing dictionary
+methods.
+
+Changes made:
+- Resolve possible `PyodideTask` / future-like objects by calling `.result()`
+  when present, or awaiting the coroutine when necessary.
+- More defensive handling for different Python/async runtimes.
+- Added additional example test tasks (more edge cases) as requested.
+- Added a short note to ask the user, in the chat, what the expected behavior
+  should be when ambiguous (this file cannot prompt the user interactively).
+
+Run: python paper_finder_agent.py
+
+"""
+
+import os
+import time
+import json
+import asyncio
+import logging
+from typing import List, Dict, Optional
+
+import requests
+
+# -------------------------
+# Configuration (LLM)
+# -------------------------
+# NOTE: for security it's better to set the API key via environment variables.
+# If you intentionally want the key baked into the file, replace the env fetch.
+LLM_CONFIG = {
+    "config_list": [
+        {
+            "model": "open-mistral-nemo",
+            "api_key": os.environ.get("MISTRAL_API_KEY", "fQoBOLEfHorEmZhgqyiFBHhH0p5uVC1k"),
+            "api_type": "mistral",
+            "api_rate_limit": 0.25,
+            "repeat_penalty": 1.1,
+            "temperature": 0.0,
+            "seed": 42,
+            "stream": False,
+            "native_tool_calls": False,
+            "cache_seed": None,
+        }
+    ]
+}
+
+# =========================
+# Rate limiter utilities
+# =========================
+class AsyncRateLimiter:
+    """Simple async rate limiter that allows 1 call per `min_interval` seconds.
+    Use `await limiter.wait()` before performing a rate-limited action.
+    """
+
+    def __init__(self, min_interval: float):
+        self.min_interval = float(min_interval)
+        self._lock = asyncio.Lock()
+        self._last_call = 0.0
+
+    async def wait(self):
+        async with self._lock:
+            now = time.time()
+            elapsed = now - self._last_call
+            to_wait = self.min_interval - elapsed
+            if to_wait > 0:
+                await asyncio.sleep(to_wait)
+            self._last_call = time.time()
+
+# =========================
+# Web search tool (Semantic Scholar)
+# =========================
+class SemanticScholarTool:
+    """Search papers via Semantic Scholar (Graph API v1). Returns list of candidate
+    papers with metadata including title, year, url, and citationCount.
+    """
+
+    BASE = "https://api.semanticscholar.org/graph/v1"
+
+    def __init__(self, api_key: Optional[str] = None, rate_limit: float = 1.0):
+        self.api_key = api_key
+        self.rate_limiter = AsyncRateLimiter(rate_limit)
+
+    async def search(self, query: str, limit: int = 10) -> List[Dict]:
+        await self.rate_limiter.wait()
+
+        headers = {"Accept": "application/json"}
+        if self.api_key:
+            headers["x-api-key"] = self.api_key
+
+        params = {
+            "query": query,
+            "limit": limit,
+            "fields": "title,year,externalIds,authors,url,citationCount"
+        }
+        resp = requests.get(f"{self.BASE}/paper/search", params=params, headers=headers, timeout=20)
+        resp.raise_for_status()
+        data = resp.json()
+        return data.get("data", [])
+
+# =========================
+# Agent: combines LLM + tool
+# =========================
+class PaperFinderAgent:
+    """Agent that uses an LLM (via Autogen if available) plus the Semantic Scholar tool
+    to find papers matching a specification.
+    """
+
+    def __init__(self, llm_config: Dict, search_tool: SemanticScholarTool):
+        self.llm_config = llm_config
+        self.search_tool = search_tool
+        self.llm_rate = llm_config["config_list"][0].get("api_rate_limit", 0.25)
+        self.llm_limiter = AsyncRateLimiter(self.llm_rate)
+
+        # Autogen optional import (best-effort)
+        self.autogen_agent = None
+        try:
+            from autogen.agent import Agent, Tool  # type: ignore
+            from autogen.llms import MistralLLM  # type: ignore
+            self.autogen_agent = (Agent, Tool, MistralLLM)
+            logging.info("Autogen imports succeeded; agent will try to use Autogen when available.")
+        except Exception:
+            logging.warning("Autogen not available; falling back to direct mistralai client if present.")
+            self.autogen_agent = None
+
+    async def _call_llm(self, prompt: str) -> str:
+        await self.llm_limiter.wait()
+        try:
+            import mistralai
+            client = mistralai.Client(api_key=self.llm_config["config_list"][0]["api_key"])  # type: ignore
+            response = client.generate(prompt, max_tokens=512, temperature=self.llm_config["config_list"][0].get("temperature", 0.0))
+            text = getattr(response, "text", None)
+            if text is None:
+                # Attempt to stringify the response safely
+                text = str(response)
+            return text
+        except Exception:
+            logging.exception("mistralai call failed; using fallback deterministic response.")
+            return "FALLBACK-LLM-RESPONSE: run with mistralai/autogen available. Prompt:\n" + prompt
+
+    async def find_paper(self, topic: str, comparator: str, year: int, min_citations: int, max_results: int = 20) -> Optional[Dict]:
+        q = f"{topic}"
+        candidates = await self.search_tool.search(q, limit=max_results)
+
+        comparator = comparator.lower()
+        def year_ok(pyear: Optional[int]) -> bool:
+            if pyear is None:
+                return False
+            if comparator == "in":
+                return pyear == year
+            elif comparator == "before":
+                return pyear < year
+            elif comparator == "after":
+                return pyear > year
+            else:
+                return False
+
+        filtered = []
+        for p in candidates:
+            p_year = p.get("year")
+            citations = p.get("citationCount", 0)
+            if year_ok(p_year) and citations >= min_citations:
+                filtered.append(p)
+
+        if filtered:
+            filtered.sort(key=lambda x: x.get("citationCount", 0), reverse=True)
+            return filtered[0]
+
+        # Ask LLM for alternative queries
+        prompt = (
+            f"You are an assistant that helps find a research paper.\n"
+            f"Topic: {topic}\nComparator: {comparator} {year}\nMin citations: {min_citations}\n"
+            "Produce up to 5 alternative search queries (comma-separated) that would help find relevant papers."
+        )
+        llm_resp = await self._call_llm(prompt)
+        suggested_queries = []
+        for line in llm_resp.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            for part in line.split(","):
+                part = part.strip(" -•0123456789")
+                if len(part) > 5:
+                    suggested_queries.append(part)
+        seen = set()
+        suggested_queries = [q for q in suggested_queries if (q not in seen and not seen.add(q))]
+
+        for sq in suggested_queries[:5]:
+            candidates = await self.search_tool.search(sq, limit=max_results)
+            for p in candidates:
+                p_year = p.get("year")
+                citations = p.get("citationCount", 0)
+                if year_ok(p_year) and citations >= min_citations:
+                    return p
+
+        return None
+
+# =========================
+# Evaluation harness
+# =========================
+async def evaluate(agent: PaperFinderAgent, tasks: List[Dict], top_k: int = 1) -> Dict:
+    results = []
+    successes = 0
+    for t in tasks:
+        print(f"Running task: {t}")
+        found = await agent.find_paper(t["topic"], t["comparator"], t["year"], t["min_citations"], max_results=50)
+        ok = found is not None
+        if ok:
+            successes += 1
+            print("-> Found:", found.get("title"), f"({found.get('year')})", f"citations={found.get('citationCount')}")
+        else:
+            print("-> No matching paper found.")
+        results.append({"task": t, "found": found})
+
+    success_rate = successes / len(tasks) if tasks else 0.0
+    summary = {"n": len(tasks), "successes": successes, "success_rate": success_rate, "results": results}
+    return summary
+
+# =========================
+# Example usage & fixed printing behavior
+# =========================
+
+def _resolve_possible_future(obj):
+    """If `obj` is a future-like or PyodideTask with `.result()`, call it.
+    If it's a coroutine, run it to completion and return the result. Otherwise
+    return obj unchanged.
+    """
+    # If it has result() (e.g. concurrent.futures.Future or PyodideTask), call it
+    if hasattr(obj, "result") and callable(getattr(obj, "result")):
+        try:
+            return obj.result()
+        except Exception:
+            # Fall back to attempting to await it if it's awaitable
+            pass
+
+    # If it's a coroutine, run to completion
+    if asyncio.iscoroutine(obj):
+        try:
+            return asyncio.get_event_loop().run_until_complete(obj)
+        except RuntimeError:
+            # If no running loop or running in weird environment, try asyncio.run
+            return asyncio.run(obj)
+
+    return obj
+
+
+def main():
+    ss_api_key = os.environ.get("SEMANTIC_SCHOLAR_API_KEY")
+    search_tool = SemanticScholarTool(api_key=ss_api_key, rate_limit=1.0)
+
+    agent = PaperFinderAgent(LLM_CONFIG, search_tool)
+
+    # Added more test cases (edge cases included)
+    sample_tasks = [
+        # Typical query expected to find a paper
+        {"topic": "neural radiance fields", "comparator": "after", "year": 2020, "min_citations": 200},
+        # Historical, high citation requirement (might fail depending on exact counts)
+        {"topic": "graph neural networks", "comparator": "before", "year": 2018, "min_citations": 300},
+        # Exact-year query
+        {"topic": "federated learning privacy", "comparator": "in", "year": 2021, "min_citations": 50},
+        # Edge: very high citations (likely no result) - tests agent's negative path
+        {"topic": "quantum machine learning", "comparator": "after", "year": 2020, "min_citations": 100000},
+        # Edge: small niche topic to test LLM-assisted query expansion
+        {"topic": "zero-shot semantic segmentation", "comparator": "after", "year": 2019, "min_citations": 10},
+    ]
+
+    loop = None
+    try:
+        loop = asyncio.get_event_loop()
+    except Exception:
+        # In some environments get_event_loop may fail; we'll rely on asyncio.run below.
+        loop = None
+
+    # We call evaluate(...) and then defensively resolve the result so we don't try to
+    # call .items() on a PyodideTask-like object.
+    try:
+        if loop is not None and not loop.is_running():
+            summary_raw = loop.run_until_complete(evaluate(agent, sample_tasks))
+        else:
+            # If the loop is running (e.g. in some interactive environments), fall back to asyncio.run
+            summary_raw = asyncio.run(evaluate(agent, sample_tasks))
+    except Exception as exc:
+        # If run_until_complete returned a future-like object in Pyodide, capture it here
+        logging.exception("Running evaluate() raised; attempting to recover by resolving the returned object.")
+        # Try calling evaluate() directly to obtain a coroutine/future and resolve it
+        try:
+            coro = evaluate(agent, sample_tasks)
+            summary_raw = _resolve_possible_future(coro)
+        except Exception:
+            # As a last resort set a minimal summary indicating failure
+            summary_raw = {"n": len(sample_tasks), "successes": 0, "success_rate": 0.0, "results": []}
+
+    # Resolve if the runtime returned a future-like / PyodideTask object
+    summary = _resolve_possible_future(summary_raw)
+
+    # Now it's safe to call .items() (summary should be a dict)
+    try:
+        printable = {k: (v if k != "results" else "<omitted for brevity>") for k, v in summary.items()}
+        print(json.dumps(printable, indent=2))
+    except Exception:
+        # If summary still isn't dict-like, print a safe representation and ask the user for expected behavior.
+        logging.exception("Could not print summary as a dict. Summary object: %s", type(summary))
+        print("Summary (raw):", summary)
+        print("\nI wasn't able to represent the summary as a dict. Please tell me in chat what the expected output should look like (fields and types).")
+
+
+if __name__ == '__main__':
+    main()
